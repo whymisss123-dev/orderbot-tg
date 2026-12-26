@@ -2,11 +2,79 @@
 """Storage + state machine for the Discord orders bot. No discord imports here, so it is unit-testable offline."""
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import json
 import re
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
+
+# --------------------------------------------------------------------------------------
+# Signed Telegram deep-link tokens for verification (shared by Discord and Telegram bots)
+# Payload fits Telegram's 64-char ?start= limit and needs no shared database:
+#   v1<discord_id>_<unix_ts_base36>_<hmac_sha256_8b_base64url>
+# The secret is VERIFY_SECRET if set, otherwise the Discord bot token (present on both hosts).
+# --------------------------------------------------------------------------------------
+VERIFY_TOKEN_PREFIX = "v1"
+_B36 = "0123456789abcdefghijklmnopqrstuvwxyz"
+
+
+def _int36(n: int) -> str:
+    n = int(n)
+    if n == 0:
+        return "0"
+    out = ""
+    while n:
+        n, r = divmod(n, 36)
+        out = _B36[r] + out
+    return out
+
+
+def verify_token_sig(discord_user_id: int, ts: int, secret: str) -> str:
+    msg = f"{int(discord_user_id)}:{int(ts)}".encode("ascii")
+    sig = hmac.new(str(secret).encode("utf-8"), msg, hashlib.sha256).digest()[:8]
+    return base64.urlsafe_b64encode(sig).decode("ascii").rstrip("=")
+
+
+def make_verify_token(discord_user_id: int, secret: str, ttl_seconds: int = 1800,
+                      now: int | None = None) -> str:
+    if not secret:
+        raise ValueError("verify secret is empty")
+    ts = int(time.time() if now is None else now)
+    return f"{VERIFY_TOKEN_PREFIX}{int(discord_user_id)}_{_int36(ts)}_{verify_token_sig(discord_user_id, ts, secret)}"
+
+
+def parse_verify_token(payload: str, secret: str, max_age_seconds: int = 1800,
+                       now: int | None = None) -> tuple[int, int] | None:
+    """Return (discord_user_id, issued_ts) if the signature is valid and the token is not expired."""
+    if not secret:
+        return None
+    p = str(payload or "").strip()
+    if not p.startswith(VERIFY_TOKEN_PREFIX):
+        return None
+    parts = p[len(VERIFY_TOKEN_PREFIX):].split("_")
+    if len(parts) != 3:
+        return None
+    uid_s, ts_s, sig = parts
+    if not uid_s.isdigit() or not ts_s or not sig:
+        return None
+    try:
+        ts = int(ts_s, 36)
+    except ValueError:
+        return None
+    uid = int(uid_s)
+    if not hmac.compare_digest(sig, verify_token_sig(uid, ts, secret)):
+        return None
+    cur = int(time.time() if now is None else now)
+    if ts > cur + 300:
+        return None
+    if cur - ts > int(max_age_seconds):
+        return None
+    return uid, ts
+
 
 STATUS_OPEN = "open"
 STATUS_PENDING = "pending"
