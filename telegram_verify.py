@@ -461,6 +461,26 @@ class TelegramVerifier:
             return
         await self._bind(message, int(hit["id"]), _as_int(self.cfg.get("guild_id")) or None)
 
+    def _verify_secret(self) -> str:
+        """Секрет подписи диплинков: VERIFY_SECRET или Discord-токен (есть на обоих хостах)."""
+        import os
+        return ((os.environ.get("VERIFY_SECRET") or "").strip()
+                or str(self.cfg.get("discord_token") or "").strip()
+                or str(self.cfg.get("token") or "").strip())
+
+    async def _bind_signed(self, message: Message, payload: str) -> None:
+        """Диплинк ?start=v1... — Discord ID и время внутри подписаны HMAC, ввод руками не нужен."""
+        ttl = _as_int(self.cfg.get("verification_code_ttl_minutes")) or 30
+        parsed = core.parse_verify_token(payload, self._verify_secret(), max_age_seconds=ttl * 60)
+        if parsed is None:
+            await message.answer(
+                "❌ Ссылка верификации недействительна или устарела.\n"
+                "Нажми кнопку «✅ Пройти верификацию» в Discord ещё раз."
+            )
+            return
+        discord_user_id, _issued = parsed
+        await self._bind(message, int(discord_user_id), _as_int(self.cfg.get("guild_id")) or None)
+
     async def _bind_with_code(self, message: Message, raw_code: str) -> None:
         code = raw_code.strip().upper()
         row = self.store.tg_code_get(code)
@@ -489,6 +509,9 @@ class TelegramVerifier:
                 await message.answer("⛔ Доступ к боту ограничен.")
                 return
             payload = (command.args or "").strip()
+            if payload.startswith(core.VERIFY_TOKEN_PREFIX):
+                await self._bind_signed(message, payload)
+                return
             if payload.startswith("verify_"):
                 await self._bind_with_code(message, payload[len("verify_"):])
                 return
